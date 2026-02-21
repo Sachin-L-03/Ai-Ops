@@ -1,0 +1,46 @@
+{
+  "redis": {
+    "host": "localhost",
+    "port": 6379,
+    "db": 0,
+    "decode_responses": true
+  },
+  "streams": {
+    "anomalies": "aiops:anomalies",
+    "features": "aiops:features",
+    "logs": "aiops:logs",
+    "rca_output": "aiops:rca"
+  },
+  "consumer_group": {
+    "name": "rca-workers",
+    "consumer_name": "rca-worker-1"
+  },
+  "gemini": {
+    "api_key": "YOUR_GEMINI_API_KEY_HERE",
+    "model_name": "gemini-1.5-flash",
+    "temperature": 0.1,
+    "max_output_tokens": 2048,
+    "timeout_seconds": 30
+  },
+  "context_windows": {
+    "features_minutes": 30,
+    "logs_minutes": 10,
+    "anomaly_history_hours": [1, 24]
+  },
+  "retry_policy": {
+    "max_retries": 3,
+    "initial_backoff_seconds": 2,
+    "max_backoff_seconds": 60,
+    "backoff_multiplier": 2
+  },
+  "processing": {
+    "block_ms": 5000,
+    "batch_size": 1,
+    "max_processing_time_seconds": 120
+  },
+  "validation": {
+    "allowed_components": ["cpu", "memory", "network", "application", "security", "disk"],
+    "severity_range": [1, 10],
+    "confidence_range": [0.0, 1.0]
+  }
+}

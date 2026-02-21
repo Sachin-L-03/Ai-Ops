@@ -1,0 +1,13 @@
+# AIOps Anomaly Detection Service - Requirements
+# Python 3.8+
+
+# Core ML/Data Science
+numpy>=1.21.0
+scikit-learn>=1.0.0
+joblib>=1.1.0
+
+# Redis
+redis>=4.3.0
+
+# Utilities
+python-dateutil>=2.8.0

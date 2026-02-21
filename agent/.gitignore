@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+
+# Agent specific
+config.json
+agent_buffer.db
+agent_buffer.db-journal
+*.log
+logs/
+
+# OS
+.DS_Store
+Thumbs.db

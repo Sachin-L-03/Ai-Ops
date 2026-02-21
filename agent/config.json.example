@@ -1,0 +1,15 @@
+{
+  "backend_url": "http://localhost:8000",
+  "api_key": "demo_key_12345",
+  "machine_id": "windows-machine-01",
+  "collection_interval": 15,
+  "batch_send_interval": 15,
+  "log_level": "INFO",
+  "enable_event_logs": true,
+  "enable_process_monitoring": true,
+  "enable_network_monitoring": true,
+  "buffer_db_path": "agent_buffer.db",
+  "max_buffer_size_mb": 100,
+  "retry_interval": 30,
+  "max_batch_size": 50
+}

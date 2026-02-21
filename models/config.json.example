@@ -1,0 +1,48 @@
+{
+  "_comment": "AIOps Anomaly Detection Service Configuration",
+  
+  "redis_host": "localhost",
+  "redis_port": 6379,
+  "redis_db": 0,
+  "redis_password": "",
+  
+  "_streams": "Redis Stream Configuration",
+  "features_stream": "aiops:features",
+  "anomalies_stream": "aiops:anomalies",
+  "consumer_group": "anomaly-detection",
+  "consumer_name": "anomaly-worker-01",
+  "batch_size": 10,
+  
+  "_coldstart": "Cold-Start Configuration",
+  "coldstart_buffer_size": 100,
+  "_coldstart_note": "Number of samples to collect before training initial model",
+  
+  "_model": "Isolation Forest Model Parameters",
+  "contamination": 0.05,
+  "_contamination_note": "Expected proportion of anomalies (0.01-0.1 typical)",
+  "n_estimators": 100,
+  "_n_estimators_note": "Number of trees in the forest (more = better accuracy, slower)",
+  "max_samples": 256,
+  "_max_samples_note": "Maximum samples used per tree (lower = faster, less memory)",
+  
+  "_detection": "Anomaly Detection Parameters",
+  "anomaly_threshold": 0.0,
+  "_threshold_note": "Threshold for anomaly score (higher score = more anomalous)",
+  
+  "_adaptation": "Continuous Learning Configuration",
+  "sliding_window_size": 1000,
+  "_window_note": "Number of recent samples to keep for retraining",
+  "retrain_interval_seconds": 3600,
+  "_retrain_note": "Retrain models every N seconds (3600 = 1 hour)",
+  
+  "_persistence": "Model Persistence",
+  "model_persistence_dir": "models_data",
+  "_persistence_note": "Directory to save/load trained models",
+  
+  "_explainability": "Explainability Configuration",
+  "top_k_features": 5,
+  "_top_k_note": "Number of top deviating features to include in anomaly events",
+  
+  "_logging": "Logging Configuration",
+  "log_level": "INFO"
+}
