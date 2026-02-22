@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     # Redis Streams
     metrics_stream_name: str = "aiops:metrics"
     logs_stream_name: str = "aiops:logs"
+    network_stream_name: str = "aiops:network"
     stream_maxlen: int = 10000  # Maximum stream length (approximate)
     
     model_config = SettingsConfigDict(

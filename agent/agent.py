@@ -31,6 +31,8 @@ from contextlib import contextmanager
 import psutil
 import requests
 
+from network_collector import NetworkSecurityCollector
+
 # Windows-specific imports
 try:
     import win32evtlog
@@ -414,6 +416,24 @@ class MetricsCollector:
         except:
             return None
     
+    def _get_local_ip(self) -> str:
+        """Get the local IP address of the machine."""
+        try:
+            import socket
+            # Create a socket and connect to a public DNS to determine local IP
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            local_ip = s.getsockname()[0]
+            s.close()
+            return local_ip
+        except:
+            try:
+                # Fallback: get hostname IP
+                import socket
+                return socket.gethostbyname(socket.gethostname())
+            except:
+                return "unknown"
+    
     def collect_process_snapshot(self) -> List[Dict[str, Any]]:
         """
         Collect snapshot of running processes.
@@ -625,6 +645,7 @@ class AIOpsAgent:
         )
         self.metrics_collector = MetricsCollector(self.config.machine_id)
         self.event_log_collector = WindowsEventLogCollector(self.config.machine_id)
+        self.network_security_collector = NetworkSecurityCollector(self.config.machine_id)
         
         # Thread-safe queue for data collection
         self.data_queue = queue.Queue(maxsize=1000)
@@ -653,6 +674,7 @@ class AIOpsAgent:
             threading.Thread(target=self._metrics_collector_worker, name="MetricsCollector", daemon=True),
             threading.Thread(target=self._log_collector_worker, name="LogCollector", daemon=True),
             threading.Thread(target=self._process_network_worker, name="ProcessNetworkMonitor", daemon=True),
+            threading.Thread(target=self._network_security_worker, name="NetworkSecurity", daemon=True),
             threading.Thread(target=self._sender_worker, name="Sender", daemon=True),
             threading.Thread(target=self._stats_reporter, name="StatsReporter", daemon=True)
         ]
@@ -694,6 +716,8 @@ class AIOpsAgent:
                 metrics = self.metrics_collector.collect_metrics()
                 
                 if metrics:
+                    # Add source IP to metrics
+                    metrics['source_ip'] = self.metrics_collector._get_local_ip()
                     # Add to queue
                     try:
                         self.data_queue.put(('metrics', metrics), block=False)
@@ -724,6 +748,7 @@ class AIOpsAgent:
                 
                 if logs:
                     # Create log payload
+                    local_ip = self.metrics_collector._get_local_ip()
                     log_payload = {
                         'machine_id': self.config.machine_id,
                         'timestamp': time.time(),
@@ -735,7 +760,8 @@ class AIOpsAgent:
                                 'additional_data': {
                                     'event_id': log['event_id'],
                                     'computer': log['computer'],
-                                    'time_generated': log['time_generated']
+                                    'time_generated': log['time_generated'],
+                                    'source_ip': local_ip
                                 }
                             }
                             for log in logs
@@ -779,6 +805,7 @@ class AIOpsAgent:
                     
                     if processes:
                         # Create log payload with process info
+                        local_ip = self.metrics_collector._get_local_ip()
                         process_payload = {
                             'machine_id': self.config.machine_id,
                             'timestamp': time.time(),
@@ -789,7 +816,8 @@ class AIOpsAgent:
                                     'source': 'ProcessMonitor',
                                     'additional_data': {
                                         'process_count': len(processes),
-                                        'top_processes': processes[:20]  # Top 20 by order
+                                        'top_processes': processes[:20],  # Top 20 by order
+                                        'source_ip': local_ip
                                     }
                                 }
                             ]
@@ -805,6 +833,7 @@ class AIOpsAgent:
                         connections = self.metrics_collector.collect_network_connections()
                         
                         if connections:
+                            local_ip = self.metrics_collector._get_local_ip()
                             network_payload = {
                                 'machine_id': self.config.machine_id,
                                 'timestamp': time.time(),
@@ -815,7 +844,8 @@ class AIOpsAgent:
                                         'source': 'NetworkMonitor',
                                         'additional_data': {
                                             'connection_count': len(connections),
-                                            'connections': connections[:50]  # Top 50
+                                            'connections': connections[:50],  # Top 50
+                                            'source_ip': local_ip
                                         }
                                     }
                                 ]
@@ -835,11 +865,43 @@ class AIOpsAgent:
                 self.logger.error(f"Error in process/network monitor: {e}")
                 time.sleep(5)
     
+    def _network_security_worker(self):
+        """Worker thread for collecting network security telemetry."""
+        self.logger.info("Network security collector worker started")
+
+        if not self.config.get('enable_network_monitoring', True):
+            self.logger.info("Network monitoring disabled in config")
+            return
+
+        # Collect every 30 s — lightweight, state-diffed, low overhead
+        collection_interval = self.config.get('network_security_interval', 30)
+
+        while self.running:
+            try:
+                events = self.network_security_collector.collect_all()
+
+                if events:
+                    payload = {
+                        'machine_id': self.config.machine_id,
+                        'timestamp': time.time(),
+                        'network_events': events,
+                    }
+                    try:
+                        self.data_queue.put(('network', payload), block=False)
+                    except queue.Full:
+                        self.logger.warning("Data queue full, dropping network security data")
+
+                time.sleep(collection_interval)
+
+            except Exception as exc:
+                self.logger.error(f"Error in network security worker: {exc}")
+                time.sleep(10)
+
     def _sender_worker(self):
         """Worker thread for sending data to backend."""
         self.logger.info("Sender worker started")
         
-        batch = {'metrics': [], 'logs': []}
+        batch = {'metrics': [], 'logs': [], 'network': []}
         last_send_time = time.time()
         
         while self.running:
@@ -861,12 +923,12 @@ class AIOpsAgent:
                     (len(batch['metrics']) + len(batch['logs']) >= self.config.max_batch_size)
                 )
                 
-                if should_send and (batch['metrics'] or batch['logs']):
+                if should_send and (batch['metrics'] or batch['logs'] or batch['network']):
                     # Send batched data
                     self._send_batch(batch)
-                    
+
                     # Reset batch
-                    batch = {'metrics': [], 'logs': []}
+                    batch = {'metrics': [], 'logs': [], 'network': []}
                     last_send_time = current_time
                 
                 # Also try to send buffered data
@@ -897,6 +959,10 @@ class AIOpsAgent:
             if not success:
                 # Buffer for later retry
                 self.buffer_db.add_payload('logs', logs_payload)
+
+        # Send network security events (best-effort, not buffered — telemetry can be lost)
+        for net_payload in batch.get('network', []):
+            self._send_payload('network', net_payload, headers)
     
     def _send_payload(self, payload_type: str, payload: Dict, headers: Dict) -> bool:
         """

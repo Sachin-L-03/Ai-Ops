@@ -1,0 +1,13 @@
+{
+  "redis_host": "localhost",
+  "redis_port": 6379,
+  "redis_db": 0,
+  "redis_password": "",
+  "network_stream": "aiops:network",
+  "findings_stream": "aiops:security_findings",
+  "consumer_group": "security-advisor",
+  "consumer_name": "advisor-worker-01",
+  "scan_interval_seconds": 60,
+  "dedup_ttl_seconds": 300,
+  "log_level": "INFO"
+}

@@ -67,7 +67,11 @@ class ServiceConfig:
     @property
     def logs_stream(self) -> str:
         return self.config['logs_stream']
-    
+
+    @property
+    def network_stream(self) -> str:
+        return self.config.get('network_stream', 'aiops:network')
+
     @property
     def features_stream(self) -> str:
         return self.config['features_stream']
@@ -184,10 +188,133 @@ class FeatureVector:
     
     # Metadata
     window_size: int  # Number of samples in window
-    
+
+    # ---- Security features (rolling window, network stream) ----
+    unique_ports_contacted: int = 0
+    connection_attempt_rate: float = 0.0
+    failed_connection_ratio: float = 0.0
+    sequential_port_score: float = 0.0
+    short_connection_ratio: float = 0.0
+    sensitive_port_access_count: int = 0
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for Redis."""
         return asdict(self)
+
+
+# ============================================================================
+# Network Security Rolling Window
+# ============================================================================
+
+@dataclass
+class NetworkConnectionSample:
+    """Single connection event from aiops:network."""
+    timestamp: float
+    dest_port: int
+    status: str         # 'success' or 'failed'
+    connection_duration_ms: int
+    is_sensitive_port: bool
+    src_ip: str
+
+
+class NetworkSecurityWindow:
+    """
+    Rolling window of network connection events per machine.
+
+    Computes security-focused features over a configurable time window
+    using the same sliding-window pattern as RollingWindow.
+    """
+
+    def __init__(self, window_size_seconds: int = 300):
+        self.window_size_seconds = window_size_seconds
+        self.samples: deque = deque()
+
+    def add_events(self, events: List[Dict[str, Any]]):
+        """Ingest a batch of network events and prune stale data."""
+        for evt in events:
+            event_type = evt.get('event_type', '')
+            if event_type not in ('connection_event', ''):
+                continue          # skip listening_port / summary events
+            try:
+                sample = NetworkConnectionSample(
+                    timestamp=time.time(),
+                    dest_port=int(evt.get('dest_port') or 0),
+                    status=evt.get('status', 'success'),
+                    connection_duration_ms=int(evt.get('connection_duration_ms') or 0),
+                    is_sensitive_port=bool(evt.get('is_sensitive_port', False)),
+                    src_ip=str(evt.get('source_ip', '')),
+                )
+                self.samples.append(sample)
+            except Exception:
+                pass
+        self._prune()
+
+    def _prune(self):
+        """Remove samples older than the window."""
+        cutoff = time.time() - self.window_size_seconds
+        while self.samples and self.samples[0].timestamp < cutoff:
+            self.samples.popleft()
+
+    def compute_security_features(self) -> Dict[str, Any]:
+        """
+        Compute the 6 security feature signals over the current window.
+
+        Returns a dict with zero-safe defaults when the window is empty.
+        """
+        if not self.samples:
+            return {
+                'unique_ports_contacted': 0,
+                'connection_attempt_rate': 0.0,
+                'failed_connection_ratio': 0.0,
+                'sequential_port_score': 0.0,
+                'short_connection_ratio': 0.0,
+                'sensitive_port_access_count': 0,
+            }
+
+        samples = list(self.samples)
+        n = len(samples)
+        window_secs = max(
+            self.window_size_seconds,
+            samples[-1].timestamp - samples[0].timestamp + 1,
+        )
+
+        ports = [s.dest_port for s in samples if s.dest_port > 0]
+        unique_ports = len(set(ports))
+
+        # Connection attempt rate (connections per second)
+        attempt_rate = n / window_secs
+
+        # Failed connection ratio
+        failed = sum(1 for s in samples if s.status == 'failed')
+        failed_ratio = failed / n if n else 0.0
+
+        # Sequential port score: ratio of consecutive integer ports in set
+        # High score (close to 1) indicates port scanning
+        sorted_ports = sorted(set(ports))
+        sequential_pairs = sum(
+            1 for i in range(1, len(sorted_ports))
+            if sorted_ports[i] - sorted_ports[i - 1] == 1
+        )
+        seq_score = sequential_pairs / max(1, len(sorted_ports) - 1) if len(sorted_ports) > 1 else 0.0
+
+        # Short connection ratio: connections closed in < 200 ms
+        short = sum(
+            1 for s in samples
+            if 0 <= s.connection_duration_ms < 200 and s.status == 'failed'
+        )
+        short_ratio = short / n if n else 0.0
+
+        # Sensitive port access count
+        sensitive_count = sum(1 for s in samples if s.is_sensitive_port)
+
+        return {
+            'unique_ports_contacted': unique_ports,
+            'connection_attempt_rate': round(attempt_rate, 4),
+            'failed_connection_ratio': round(failed_ratio, 4),
+            'sequential_port_score': round(seq_score, 4),
+            'short_connection_ratio': round(short_ratio, 4),
+            'sensitive_port_access_count': sensitive_count,
+        }
 
 
 # ============================================================================
@@ -380,7 +507,10 @@ class FeatureEngineeringService:
         
         # Rolling windows per machine
         self.windows: Dict[str, RollingWindow] = {}
-        
+
+        # Network security windows per machine
+        self.net_windows: Dict[str, NetworkSecurityWindow] = {}
+
         # Control flag
         self.running = False
         
@@ -412,8 +542,8 @@ class FeatureEngineeringService:
     
     def _ensure_consumer_groups(self):
         """Ensure consumer groups exist for streams."""
-        streams = [self.config.metrics_stream, self.config.logs_stream]
-        
+        streams = [self.config.metrics_stream, self.config.logs_stream, self.config.network_stream]
+
         for stream in streams:
             try:
                 # Try to create consumer group
@@ -473,10 +603,13 @@ class FeatureEngineeringService:
             try:
                 # Read from metrics stream
                 metrics_processed = self._process_metrics_stream()
-                
+
                 # Read from logs stream
                 logs_processed = self._process_logs_stream()
-                
+
+                # Read from network security stream
+                self._process_network_stream()
+
                 # Log statistics every 60 seconds
                 current_time = time.time()
                 if current_time - last_stats_time >= 60:
@@ -624,11 +757,64 @@ class FeatureEngineeringService:
                         self.redis_client.xack(stream_name, self.config.consumer_group, message_id)
             
             return processed_count
-            
+
         except Exception as e:
             self.logger.error(f"Error reading logs stream: {e}")
             return 0
-    
+
+    def _process_network_stream(self) -> int:
+        """
+        Consume aiops:network events and feed the per-machine NetworkSecurityWindow.
+
+        Returns:
+            Number of messages processed.
+        """
+        try:
+            messages = self.redis_client.xreadgroup(
+                self.config.consumer_group,
+                self.config.consumer_name,
+                {self.config.network_stream: '>'},
+                count=self.config.batch_size,
+                block=50,
+            )
+
+            if not messages:
+                return 0
+
+            processed = 0
+            for stream_name, stream_messages in messages:
+                for message_id, message_data in stream_messages:
+                    try:
+                        payload_json = message_data.get(b'payload', b'{}')
+                        payload = json.loads(payload_json)
+
+                        machine_id = payload.get('machine_id')
+                        if not machine_id:
+                            self.redis_client.xack(stream_name, self.config.consumer_group, message_id)
+                            continue
+
+                        events = payload.get('network_events', [])
+
+                        if machine_id not in self.net_windows:
+                            self.net_windows[machine_id] = NetworkSecurityWindow(
+                                self.config.window_size_seconds
+                            )
+
+                        self.net_windows[machine_id].add_events(events)
+
+                        self.redis_client.xack(stream_name, self.config.consumer_group, message_id)
+                        processed += 1
+
+                    except Exception as exc:
+                        self.logger.error(f"Error processing network message {message_id}: {exc}")
+                        self.redis_client.xack(stream_name, self.config.consumer_group, message_id)
+
+            return processed
+
+        except Exception as exc:
+            self.logger.error(f"Error reading network stream: {exc}")
+            return 0
+
     def _compute_features(
         self,
         machine_id: str,
@@ -685,15 +871,33 @@ class FeatureEngineeringService:
                 failed_login_count=log_counters['failed_login_count'],
                 error_log_count=log_counters['error_log_count'],
                 warning_log_count=log_counters['warning_log_count'],
-                window_size=window.get_window_size()
+                window_size=window.get_window_size(),
+                **self._get_security_features(machine_id),
             )
-            
+
             return features
             
         except Exception as e:
             self.logger.error(f"Error computing features for {machine_id}: {e}")
             return None
-    
+
+    def _get_security_features(self, machine_id: str) -> Dict[str, Any]:
+        """
+        Return computed security features for a machine, or safe zero-defaults
+        when no network data is available yet.
+        """
+        net_win = self.net_windows.get(machine_id)
+        if net_win is None:
+            return {
+                'unique_ports_contacted': 0,
+                'connection_attempt_rate': 0.0,
+                'failed_connection_ratio': 0.0,
+                'sequential_port_score': 0.0,
+                'short_connection_ratio': 0.0,
+                'sensitive_port_access_count': 0,
+            }
+        return net_win.compute_security_features()
+
     def _publish_features(self, features: FeatureVector):
         """
         Publish feature vector to Redis stream.

@@ -181,10 +181,17 @@ class FeatureVector:
     error_log_count: int
     warning_log_count: int
     window_size: int
+    # Security features (default 0 for backward compat with old streams)
+    unique_ports_contacted: int = 0
+    connection_attempt_rate: float = 0.0
+    failed_connection_ratio: float = 0.0
+    sequential_port_score: float = 0.0
+    short_connection_ratio: float = 0.0
+    sensitive_port_access_count: int = 0
     
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'FeatureVector':
-        """Create FeatureVector from dictionary."""
+        """Create FeatureVector from dictionary. Handles missing fields safely."""
         return cls(
             machine_id=data.get('machine_id', ''),
             timestamp=data.get('timestamp', time.time()),
@@ -203,7 +210,14 @@ class FeatureVector:
             failed_login_count=data.get('failed_login_count', 0),
             error_log_count=data.get('error_log_count', 0),
             warning_log_count=data.get('warning_log_count', 0),
-            window_size=data.get('window_size', 0)
+            window_size=data.get('window_size', 0),
+            # Security features (zero-safe defaults for backward compat)
+            unique_ports_contacted=int(data.get('unique_ports_contacted', 0)),
+            connection_attempt_rate=float(data.get('connection_attempt_rate', 0.0)),
+            failed_connection_ratio=float(data.get('failed_connection_ratio', 0.0)),
+            sequential_port_score=float(data.get('sequential_port_score', 0.0)),
+            short_connection_ratio=float(data.get('short_connection_ratio', 0.0)),
+            sensitive_port_access_count=int(data.get('sensitive_port_access_count', 0)),
         )
     
     def to_feature_array(self) -> np.ndarray:
@@ -258,6 +272,7 @@ class AnomalyEvent:
     model_version: str
     top_deviating_features: Dict[str, float]
     feature_vector: Dict[str, Any]
+    anomaly_type: str = "ml_detected"
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for Redis."""
@@ -266,10 +281,111 @@ class AnomalyEvent:
             'timestamp': self.timestamp,
             'anomaly_score': self.anomaly_score,
             'is_anomaly': self.is_anomaly,
+            'anomaly_type': self.anomaly_type,
             'model_version': self.model_version,
             'top_deviating_features': self.top_deviating_features,
             'feature_vector': self.feature_vector
         }
+
+
+# ============================================================================
+# Rule-Based Fast Alert Detector
+# ============================================================================
+
+class RuleBasedAlertDetector:
+    """
+    Deterministic, zero-latency alert detector for known attack patterns.
+
+    Runs BEFORE the Isolation Forest model so critical network events
+    produce an anomaly event immediately, even during the cold-start phase.
+
+    Thresholds (configurable via constructor kwargs):
+      - port_scan_unique_ports   : unique ports in 30 s window → default 20
+      - failed_ratio_threshold   : failed_connection_ratio       → default 0.9
+      - sequential_score_threshold: sequential_port_score        → default 0.7
+      - sensitive_port_threshold : sensitive_port_access_count   → default 1
+        (only triggers if connection came from an external IP)
+    """
+
+    def __init__(
+        self,
+        logger: logging.Logger,
+        port_scan_unique_ports: int = 20,
+        failed_ratio_threshold: float = 0.9,
+        sequential_score_threshold: float = 0.7,
+        sensitive_port_threshold: int = 1,
+    ):
+        self.logger = logger
+        self.port_scan_unique_ports = port_scan_unique_ports
+        self.failed_ratio_threshold = failed_ratio_threshold
+        self.sequential_score_threshold = sequential_score_threshold
+        self.sensitive_port_threshold = sensitive_port_threshold
+
+    def check(self, fv: 'FeatureVector') -> Optional[AnomalyEvent]:
+        """
+        Evaluate security rules against a feature vector.
+
+        Returns an AnomalyEvent if any rule fires, else None.
+        The caller should also run the ML model; rule events are ADDITIVE.
+        """
+        triggered_rule: Optional[str] = None
+        score = 0.0
+
+        # Rule 1 — Port scan: many unique ports contacted in the window
+        if fv.unique_ports_contacted >= self.port_scan_unique_ports:
+            triggered_rule = "port_scan_unique_ports"
+            score = min(1.0, fv.unique_ports_contacted / self.port_scan_unique_ports)
+
+        # Rule 2 — High failure ratio suggests brute-force / SYN scan
+        elif fv.failed_connection_ratio >= self.failed_ratio_threshold:
+            triggered_rule = "high_failed_connection_ratio"
+            score = fv.failed_connection_ratio
+
+        # Rule 3 — Sequential port enumeration
+        elif fv.sequential_port_score >= self.sequential_score_threshold:
+            triggered_rule = "sequential_port_scan"
+            score = fv.sequential_port_score
+
+        # Rule 4 — Access to sensitive port (Redis, DB, RDP, SSH …)
+        elif fv.sensitive_port_access_count >= self.sensitive_port_threshold:
+            triggered_rule = "sensitive_port_access"
+            score = min(1.0, fv.sensitive_port_access_count / 5.0)
+
+        if triggered_rule is None:
+            return None
+
+        self.logger.warning(
+            f"[RULE-ALERT] {triggered_rule} | machine={fv.machine_id} | "
+            f"score={score:.3f} | "
+            f"unique_ports={fv.unique_ports_contacted} | "
+            f"failed_ratio={fv.failed_connection_ratio:.2f} | "
+            f"seq_score={fv.sequential_port_score:.2f} | "
+            f"sensitive_count={fv.sensitive_port_access_count}"
+        )
+
+        return AnomalyEvent(
+            machine_id=fv.machine_id,
+            timestamp=fv.timestamp,
+            anomaly_score=round(score, 4),
+            is_anomaly=True,
+            model_version="rule-based",
+            anomaly_type="network_scan",
+            top_deviating_features={
+                "unique_ports_contacted": float(fv.unique_ports_contacted),
+                "failed_connection_ratio": fv.failed_connection_ratio,
+                "sequential_port_score": fv.sequential_port_score,
+                "sensitive_port_access_count": float(fv.sensitive_port_access_count),
+            },
+            feature_vector={
+                "triggered_rule": triggered_rule,
+                "unique_ports_contacted": fv.unique_ports_contacted,
+                "connection_attempt_rate": fv.connection_attempt_rate,
+                "failed_connection_ratio": fv.failed_connection_ratio,
+                "sequential_port_score": fv.sequential_port_score,
+                "short_connection_ratio": fv.short_connection_ratio,
+                "sensitive_port_access_count": fv.sensitive_port_access_count,
+            },
+        )
 
 
 # ============================================================================
@@ -607,7 +723,10 @@ class AnomalyDetectionService:
         
         # Machine models (one per machine_id)
         self.machine_models: Dict[str, MachineModel] = {}
-        
+
+        # Rule-based fast alert detector
+        self.rule_detector = RuleBasedAlertDetector(self.logger)
+
         # Service state
         self.running = False
         
@@ -769,7 +888,13 @@ class AnomalyDetectionService:
                         
                         model = self.machine_models[machine_id]
                         
-                        # Add feature vector and get anomaly event
+                        # --- Rule-based fast alerts (before ML, fires even in cold-start) ---
+                        rule_event = self.rule_detector.check(feature_vec)
+                        if rule_event:
+                            self.stats['anomalies_detected'] += 1
+                            self._publish_anomaly_event(rule_event)
+
+                        # Add feature vector and get ML anomaly event
                         anomaly_event = model.add_feature_vector(feature_vec)
                         
                         # Publish anomaly event if model is trained

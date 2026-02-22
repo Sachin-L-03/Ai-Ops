@@ -128,6 +128,13 @@ class LogsRequest(BaseModel):
         }
 
 
+class NetworkRequest(BaseModel):
+    """Request schema for network security event ingestion."""
+    machine_id: str = Field(..., min_length=1, max_length=255)
+    timestamp: Optional[float] = Field(None)
+    network_events: List[Dict[str, Any]] = Field(default_factory=list)
+
+
 class IngestionResponse(BaseModel):
     """Standard response for successful ingestion."""
     status: str = "success"
@@ -675,6 +682,57 @@ async def ingest_logs(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to publish to Redis Stream: {str(e)}"
+        )
+
+
+@app.post("/api/v1/ingest/network", response_model=IngestionResponse, status_code=status.HTTP_201_CREATED)
+async def ingest_network(
+    request: NetworkRequest,
+    req: Request,
+    api_key: str = Header(..., alias="X-API-Key")
+):
+    """
+    Ingest network security telemetry from monitoring agents.
+
+    Validates the API key, attaches a server-side timestamp, and publishes
+    to the aiops:network Redis Stream for downstream processing.
+    """
+    client_ip = req.client.host if req.client else "unknown"
+    verify_api_key(api_key, client_ip)
+    validate_machine_id(request.machine_id)
+
+    server_timestamp = time.time()
+
+    payload = {
+        "machine_id": request.machine_id,
+        "client_timestamp": request.timestamp,
+        "server_timestamp": server_timestamp,
+        "network_events": request.network_events,
+        "event_count": len(request.network_events),
+        "ingested_at": datetime.utcnow().isoformat(),
+    }
+
+    validate_payload_size(payload, "network")
+
+    try:
+        stream_id = redis_manager.publish_to_stream(
+            settings.network_stream_name, payload
+        )
+        logger.info(
+            f"Network events ingested | machine_id: {request.machine_id} | "
+            f"event_count: {len(request.network_events)} | stream_id: {stream_id}"
+        )
+        return IngestionResponse(
+            status="success",
+            message=f"{len(request.network_events)} network event(s) ingested",
+            stream_id=stream_id,
+            server_timestamp=server_timestamp,
+        )
+    except Exception as e:
+        logger.error(f"Failed to publish network events | machine_id: {request.machine_id} | error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to publish to Redis Stream: {str(e)}",
         )
 
 

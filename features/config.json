@@ -5,6 +5,7 @@
   "redis_password": "",
   "metrics_stream": "aiops:metrics",
   "logs_stream": "aiops:logs",
+  "network_stream": "aiops:network",
   "features_stream": "aiops:features",
   "consumer_group": "feature-engineering",
   "consumer_name": "feature-worker-01",

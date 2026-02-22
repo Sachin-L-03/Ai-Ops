@@ -101,7 +101,8 @@ class ContextGatherer:
             'anomaly': anomaly_data,
             'features': self._get_feature_trends(machine_id, timestamp),
             'logs': self._get_log_intelligence(machine_id, timestamp),
-            'anomaly_history': self._get_anomaly_history(machine_id, timestamp)
+            'anomaly_history': self._get_anomaly_history(machine_id, timestamp),
+            'network': self._get_network_context(machine_id, timestamp),
         }
         
         return context
@@ -224,10 +225,95 @@ class ContextGatherer:
             
             logger.debug(f"Anomaly history gathered: {history}")
             return history
-            
+
         except Exception as e:
             logger.error(f"Error gathering anomaly history: {e}")
             return {'error': str(e)}
+
+    def _get_network_context(self, machine_id: str, timestamp: str) -> Dict[str, Any]:
+        """
+        Summarise recent network security telemetry from aiops:network.
+
+        Extracts the top source IPs, ports scanned, failure ratio, sensitive
+        services touched, and whether a scan pattern was detected.
+        """
+        try:
+            stream_name = self.config.get('streams', 'network', default='aiops:network')
+            minutes = self.config.get('context_windows', 'logs_minutes', default=10)
+            lookback_time = datetime.fromisoformat(timestamp) - timedelta(minutes=minutes)
+            lookback_ms = int(lookback_time.timestamp() * 1000)
+
+            entries = self.redis.xrevrange(stream_name, '+', f"{lookback_ms}-0", count=500)
+
+            total_conns = 0
+            failed_conns = 0
+            ports_contacted: set = set()
+            sensitive_services: set = set()
+            src_ip_counts: Dict[str, int] = {}
+            scan_pattern_detected = False
+
+            for _, data in entries:
+                if data.get('machine_id') != machine_id:
+                    continue
+
+                # Unpack the nested network_events array if present
+                raw_events = data.get('network_events', '[]')
+                try:
+                    events = json.loads(raw_events) if isinstance(raw_events, (str, bytes)) else raw_events
+                except Exception:
+                    events = []
+
+                for evt in events:
+                    if not isinstance(evt, dict):
+                        continue
+                    if evt.get('event_type') not in ('connection_event', '', None):
+                        continue
+
+                    total_conns += 1
+
+                    src_ip = evt.get('source_ip', 'unknown')
+                    src_ip_counts[src_ip] = src_ip_counts.get(src_ip, 0) + 1
+
+                    if evt.get('status') == 'failed':
+                        failed_conns += 1
+
+                    port = evt.get('dest_port')
+                    if port:
+                        ports_contacted.add(port)
+
+                    if evt.get('is_sensitive_port'):
+                        hint = evt.get('service_hint', str(port))
+                        sensitive_services.add(hint)
+
+            failed_ratio = round(failed_conns / total_conns, 3) if total_conns else 0.0
+            top_src_ip = max(src_ip_counts, key=src_ip_counts.get) if src_ip_counts else 'N/A'
+
+            # Detect sequential ports (port-scan heuristic)
+            sorted_ports = sorted(ports_contacted)
+            if len(sorted_ports) >= 5:
+                seq_pairs = sum(
+                    1 for i in range(1, len(sorted_ports))
+                    if sorted_ports[i] - sorted_ports[i - 1] == 1
+                )
+                scan_pattern_detected = seq_pairs >= 4
+
+            context = {
+                'time_window_minutes': minutes,
+                'total_connections': total_conns,
+                'failed_connections': failed_conns,
+                'failed_connection_ratio': failed_ratio,
+                'unique_ports_contacted': len(ports_contacted),
+                'top_source_ip': top_src_ip,
+                'sensitive_services_touched': list(sensitive_services),
+                'scan_pattern_detected': scan_pattern_detected,
+                'top_ports_sample': sorted_ports[:20],
+            }
+            logger.debug(f"Network context gathered: {context}")
+            return context
+
+        except Exception as exc:
+            logger.error(f"Error gathering network context: {exc}")
+            return {'error': str(exc), 'total_connections': 0}
     
     def _compute_stats(self, values: List[float]) -> Dict[str, float]:
         """Compute basic statistics for a list of values."""
@@ -323,7 +409,21 @@ class GeminiRCAEngine:
         features = context.get('features', {})
         logs = context.get('logs', {})
         history = context.get('anomaly_history', {})
-        
+        network = context.get('network', {})
+
+        net_section = ""
+        if network and not network.get('error'):
+            net_section = f"""
+NETWORK SECURITY CONTEXT (Last {network.get('time_window_minutes', 10)} minutes):
+- Total Connections Observed: {network.get('total_connections', 0)}
+- Failed Connections: {network.get('failed_connections', 0)} (ratio: {network.get('failed_connection_ratio', 0.0)})
+- Unique Ports Contacted: {network.get('unique_ports_contacted', 0)}
+- Top Source IP: {network.get('top_source_ip', 'N/A')}
+- Sensitive Services Touched: {', '.join(network.get('sensitive_services_touched', [])) or 'None'}
+- Port Scan Pattern Detected: {network.get('scan_pattern_detected', False)}
+- Ports Sample: {network.get('top_ports_sample', [])}
+"""
+
         prompt = f"""You are a senior Site Reliability Engineer performing root cause analysis for an AIOps platform.
 
 ANOMALY DETECTED:
@@ -345,11 +445,11 @@ LOG INTELLIGENCE (Last {logs.get('time_window_minutes', 10)} minutes):
 - Warning Logs: {logs.get('warning_count', 0)}
 - Critical Logs: {logs.get('critical_count', 0)}
 - Total Relevant Logs: {logs.get('total_relevant_logs', 0)}
-
+{net_section}
 ANOMALY HISTORY:
 {self._format_history(history)}
 
-TASK: Perform expert-level root cause analysis and provide ONLY a valid JSON response with no additional text.
+TASK: Perform expert-level root cause analysis. Consider whether this could be a port scan, brute-force attempt, lateral movement, or suspicious probing based on the network security context. Provide ONLY a valid JSON response with no additional text.
 
 REQUIRED OUTPUT SCHEMA:
 {{
@@ -362,7 +462,7 @@ REQUIRED OUTPUT SCHEMA:
 }}
 
 IMPORTANT: Return ONLY the JSON object, no markdown formatting, no explanations, no additional text."""
-        
+
         return prompt
     
     def _format_stats(self, stats: Dict) -> str:
